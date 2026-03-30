@@ -423,12 +423,18 @@ class ChameleonCom:
         self.send_cmd_auto(cmd, data, status, None, timeout)
         # wait cmd start process
         while cmd not in self.wait_response_map:
+            if self.event_closing.is_set():
+                raise NotOpenException(f"Device closed while waiting for CMD {cmd}")
             time.sleep(0.01)
         # wait response data set
-        while self.wait_response_map[cmd]['response'] is None:
-            if 'is_timeout' in self.wait_response_map[cmd] and self.wait_response_map[cmd]['is_timeout']:
-                raise TimeoutError(f"CMD {cmd} exec timeout")
-            time.sleep(0.01)
+        try:
+            while self.wait_response_map[cmd]['response'] is None:
+                if 'is_timeout' in self.wait_response_map[cmd] and self.wait_response_map[cmd]['is_timeout']:
+                    raise TimeoutError(f"CMD {cmd} exec timeout")
+                time.sleep(0.01)
+        except KeyError:
+            # close() cleared wait_response_map from another thread
+            raise NotOpenException(f"Device closed while waiting for CMD {cmd}")
         # ok, data received.
         data_response = self.wait_response_map[cmd]['response']
         del self.wait_response_map[cmd]

@@ -1096,7 +1096,9 @@ class ChameleonCMD:
         Update the configuration and data of the card slot to flash.
         :return:
         """
-        return self.device.send_cmd_sync(Command.SLOT_DATA_CONFIG_SAVE)
+        # FDS writes (including garbage collection on full flash) can take
+        # much longer than the default 3s timeout.
+        return self.device.send_cmd_sync(Command.SLOT_DATA_CONFIG_SAVE, timeout=15)
 
     def enter_bootloader(self):
         """

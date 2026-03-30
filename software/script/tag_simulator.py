@@ -44,7 +44,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 
 try:
-    from chameleon_com import ChameleonCom, OpenFailException
+    from chameleon_com import ChameleonCom, OpenFailException, NotOpenException
     from chameleon_cmd import ChameleonCMD
     from chameleon_enum import Command, SlotNumber, Status, TagSpecificType, TagSenseType
 except ImportError as e:
@@ -255,6 +255,7 @@ class TagSimulator:
         # NFC-Sensing wird für den jetzt aktivierten Slot eingeschaltet.
         # Die korrekte UID ist bereits in RAM + Flash → Reader sieht sofort 99999999.
         self.cmd.set_device_reader_mode(False)
+        #logger.info(f"In Emulator-Modus gewechselt – NFC-Sensing für den Slot ist jetzt aktiv at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}", also_console=True)
         time.sleep(0.3)
 
         rb = self.cmd.hf14a_get_anti_coll_data()
@@ -336,7 +337,7 @@ class TagSimulator:
         # durch den MCU-Neustart (50ms Delay in Firmware) wegbricht.
         # Dadurch unterdrückt thread_data_receive die "Serial Error"-Meldung.
         self.device.close()
-        time.sleep(1.0)  # Auf Neustart warten
+        time.sleep(2.5)  # Auf Neustart + USB-Re-Enumeration warten (nRF52840 braucht ~2s)
 
     def wait(self, duration: float):
         """Wartet für die angegebene Dauer mit Fortschrittsanzeige."""
@@ -398,7 +399,8 @@ class tag_simulator:
 
     @keyword("Simulate Mifare Classic Chameleon")
     def simulate_tag(self, uuid, zeitdauer=2000, tag_type='mf1k', reset=True,
-                     port=None, slot=1):
+                     port=None, slot=1, swap_uid_bytes=True,
+                     on_emulation_start=None):
         """Simuliert ein RFID-Tag für die angegebene Dauer.
 
         Args:
@@ -409,6 +411,9 @@ class tag_simulator:
             reset (bool):     SOFT_RESET nach Simulation (default ``True``).
             port (str|None):  Serieller Port. ``None`` = automatische Erkennung.
             slot (int):       Geräte-Slot 1–8 (default ``1``).
+            swap_uid_bytes (bool): UID-Bytes vor dem Schreiben umkehren (default ``False``).
+                              Setze auf ``True`` wenn der Reader die UID in umgekehrter
+                              Byte-Reihenfolge (Little-Endian) anzeigt.
 
         Returns:
             bool: ``True`` wenn Simulation erfolgreich.
@@ -416,6 +421,7 @@ class tag_simulator:
         Examples:
             | Simulate Mifare Classic Chameleon | uuid=DEADBEEF | zeitdauer=2000 |
             | Simulate Mifare Classic Chameleon | uuid=AABBCCDDEE | zeitdauer=5000 | tag_type=em410x | reset=${FALSE} |
+            | Simulate Mifare Classic Chameleon | uuid=12345678 | swap_uid_bytes=${TRUE} |
         """
         # --- Parameter normalisieren ---
         zeitdauer = float(zeitdauer) / 1000.0  # ms → s
@@ -434,7 +440,11 @@ class tag_simulator:
         logger.console(uuid)
         uid = parse_hex_id(uuid, cfg['uid_lengths'])
         # uid = bytes.fromhex(uuid)
-        logger.console(uuid)
+        if isinstance(swap_uid_bytes, str):
+            swap_uid_bytes = swap_uid_bytes.lower() not in ('false', '0', 'no', 'off')
+        if swap_uid_bytes:
+            uid = uid[::-1]
+        logger.console(f"UID (parsed): {uid.hex().upper()}")
 
         try:
             slot_enum = SlotNumber(slot)
@@ -443,7 +453,7 @@ class tag_simulator:
 
         # --- Port ermitteln ---
         if port is None:
-            port = auto_detect_port()
+            port = '/dev/ttyACM0'  # auto_detect_port()
             if port is None:
                 raise RuntimeError(
                     "ChameleonUltra nicht gefunden. "
@@ -458,33 +468,71 @@ class tag_simulator:
 
         sim = TagSimulator(port=port, slot=slot_enum)
         try:
-            sim.connect()
+            # Retry connect+setup: after a previous SOFT_RESET the USB port
+            # may not be fully re-enumerated yet (nRF52840 needs ~2s).
+            last_err = None
+            for attempt in range(3):
+                try:
+                    sim = TagSimulator(port=port, slot=slot_enum)
+                    sim.connect()
+                    if cfg['sense'] == TagSenseType.HF:
+                        sim.setup_hf_tag(cfg, uid)
+                    else:
+                        sim.setup_lf_tag(cfg, uid)
+                    last_err = None
+                    break
+                except (NotOpenException, OpenFailException, TimeoutError) as e:
+                    last_err = e
+                    self._log(f"Connect/setup attempt {attempt + 1}/3 failed: {e}")
+                    try:
+                        sim.disconnect()
+                    except Exception:
+                        pass
+                    if attempt < 2:
+                        # Re-detect port (may have changed after reboot)
+                        time.sleep(2.0)
+                        new_port = auto_detect_port()
+                        if new_port:
+                            port = new_port
+            if last_err is not None:
+                raise last_err
 
-            if cfg['sense'] == TagSenseType.HF:
-                sim.setup_hf_tag(cfg, uid)
-            else:
-                sim.setup_lf_tag(cfg, uid)
 
-            # USB-Polling pausieren
-            wait_timeout = (zeitdauer + 30) if zeitdauer > 0 else 3600
-            try:
-                sim.device.transport.timeout = wait_timeout
-            except Exception:
-                pass
+
+            # --- USB-Verbindung während Emulation schliessen ---
+            # Der nRF52840 teilt sich USB-CDC und NFCT auf demselben CPU-Kern
+            # mit gleicher Interrupt-Priorität (beide IRQ-Prio 6).
+            # USB-CDC IN-Transfers (vom Host-Kernel-Treiber) können die NFCT-
+            # Interrupt-Verarbeitung unterbrechen/verzögern → Mifare Auth-
+            # Timing-Fenster (≤600 µs) wird verpasst → Reader verliert Tag.
+            #
+            # Lösung: Serielle Verbindung komplett schliessen → alle USB-CDC-
+            # Threads stoppen → kein USB-Traffic → NFCT hat volle CPU-Priorität.
+            # Die NFC-Emulation läuft im NFCT-Peripheral autonom weiter.
+            emulation_port = sim.port
+            sim.device.close()
+            self._log("USB-Verbindung geschlossen (NFC-Emulation läuft autonom)")
 
             self._log("Simulation läuft …")
             sim.wait(zeitdauer)
+            
+         
+
+            # --- USB-Verbindung wiederherstellen für Cleanup ---
+            # Port könnte sich nach USB-Disconnect/Reconnect ändern.
+            reconnect_port = auto_detect_port() or emulation_port
+            sim.device.open(reconnect_port)
+            sim.cmd = ChameleonCMD(sim.device)
+            self._log(f"USB-Verbindung wiederhergestellt ({reconnect_port})")
 
         except Exception as exc:
             self._log(f"Fehler während Simulation: {exc}")
             raise
         finally:
-            try:
-                sim.device.transport.timeout = 0.1
-            except Exception:
-                pass
-
+            if on_emulation_start is not None:
+                on_emulation_start()
             sim.restore(cfg['sense'])
+
             if reset:
                 self._log("Starte Gerät neu (NFCT-Reset) …")
                 sim.device_reset()
