@@ -398,7 +398,7 @@ class tag_simulator:
 
     @keyword("Simulate Mifare Classic Chameleon")
     def simulate_tag(self, uuid, zeitdauer=2000, tag_type='mf1k', reset=True,
-                     port=None, slot=1):
+                     port=None, slot=1, on_emulation_start=None):
         """Simuliert ein RFID-Tag für die angegebene Dauer.
 
         Args:
@@ -464,6 +464,9 @@ class tag_simulator:
                 sim.setup_hf_tag(cfg, uid)
             else:
                 sim.setup_lf_tag(cfg, uid)
+
+            if on_emulation_start is not None:
+                on_emulation_start()
 
             # USB-Polling pausieren
             wait_timeout = (zeitdauer + 30) if zeitdauer > 0 else 3600
